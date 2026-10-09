@@ -131,7 +131,7 @@ enum AppDefaults {
 
             // Clipboard
             "restoreClipboardAfterPaste": true,
-            "clipboardRestoreDelay": 2.0,
+            "clipboardRestoreDelay": 0.25,
             "useAppleScriptPaste": false,
 
             // Audio & Media

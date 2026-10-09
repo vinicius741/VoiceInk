@@ -60,3 +60,21 @@ Select the `VoiceInk` scheme. Run builds `VoiceInk Dev.app`; Archive uses Releas
 - Run `make whisper` if the framework is missing.
 - If several Apple Development identities exist, set `LOCAL_CODESIGN_IDENTITY` explicitly.
 - For additional help, open a [GitHub issue](https://github.com/Beingpax/VoiceInk/issues).
+
+## Clipboard preservation
+
+Automatic pastes restore the original clipboard after 250 ms by default. The
+Pasting settings can select a longer delay for apps that need more time to paste.
+Consecutive pastes carry the original clipboard forward. A new copy made while
+restoration is pending takes precedence, including a copy with identical text.
+A failed paste command restores the clipboard immediately. Intentional Copy
+actions still replace the clipboard.
+
+Run the clipboard regression checks using an isolated pasteboard:
+
+```bash
+swiftc VoiceInk/Infrastructure/SystemIntegration/Paste/ClipboardManager.swift \
+  VoiceInk/Infrastructure/SystemIntegration/Paste/ClipboardPreserver.swift \
+  scripts/test-clipboard-preservation.swift -o /tmp/voiceink-clipboard-tests
+/tmp/voiceink-clipboard-tests
+```

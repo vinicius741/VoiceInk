@@ -4,8 +4,6 @@ import Foundation
 import os
 
 class CursorPaster {
-    private typealias ClipboardItemSnapshot = [(NSPasteboard.PasteboardType, Data)]
-    private typealias ClipboardSnapshot = [ClipboardItemSnapshot]
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "CursorPaster")
 
     enum PasteResult: Equatable {
@@ -25,6 +23,8 @@ class CursorPaster {
     private static let prePasteDelay: TimeInterval = 0.10
     private static let pasteShortcutEventDelay: TimeInterval = 0.01
     private static let minimumClipboardRestoreDelay: TimeInterval = 0.25
+    @MainActor private static let clipboardPreserver = ClipboardPreserver()
+    @MainActor private static var previousPasteTask: Task<PasteOutcome, Never>?
 
     static func pasteAtCursor(_ text: String) {
         Task {
@@ -38,66 +38,56 @@ class CursorPaster {
     @MainActor
     @discardableResult
     static func startPasteAtCursor(_ text: String) -> Task<PasteOutcome, Never> {
-        Task { @MainActor in
-            await performPasteSession(text)
+        let previousTask = previousPasteTask
+        let task = Task { @MainActor in
+            // Keep another dictation from replacing the clipboard between the
+            // Command key and V key events of the current paste.
+            _ = await previousTask?.value
+            return await performPasteSession(text)
         }
+        previousPasteTask = task
+        return task
     }
 
     @MainActor
     private static func performPasteSession(_ text: String) async -> PasteOutcome {
-        let pasteboard = NSPasteboard.general
         let shouldRestoreClipboard = UserDefaults.standard.bool(forKey: "restoreClipboardAfterPaste")
-        let savedContents = shouldRestoreClipboard ? snapshotClipboard(from: pasteboard) : []
-        let sessionID = UUID().uuidString
-
-        guard
-            ClipboardManager.setClipboard(
-                text,
-                transient: shouldRestoreClipboard,
-                sessionID: shouldRestoreClipboard ? sessionID : nil
-            )
-        else {
+        guard let session = clipboardPreserver.prepare(text, restoreClipboard: shouldRestoreClipboard) else {
             logger.error("Failed to prepare clipboard for paste")
             return PasteOutcome(result: .commandNotPosted, autoLearnGeneration: nil)
         }
 
         await wait(prePasteDelay)
+        guard clipboardPreserver.isCurrent(session) else {
+            // The user copied something while we were waiting. Do not paste it
+            // as dictation or overwrite it when the restore timer fires.
+            clipboardPreserver.restoreNow(for: session)
+            return PasteOutcome(result: .commandNotPosted, autoLearnGeneration: nil)
+        }
 
-        let pasteResult: PasteResult
+        let targetProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let pasteResult = await postPasteCommand()
+        if pasteResult.didPostPasteCommand {
+            let delay = max(
+                UserDefaults.standard.double(forKey: "clipboardRestoreDelay"),
+                minimumClipboardRestoreDelay
+            )
+            clipboardPreserver.scheduleRestore(for: session, after: delay)
+        } else {
+            clipboardPreserver.restoreNow(for: session)
+        }
+
         let autoLearnGeneration: UInt64?
         if AutoLearnSettings.isEnabled {
-            let targetProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            pasteResult = await postPasteCommand()
             autoLearnGeneration = await AutoLearnService.shared.pasteDidFinish(
                 text: text,
                 processID: targetProcessID,
                 commandPosted: pasteResult.didPostPasteCommand
             )
         } else {
-            pasteResult = await postPasteCommand()
             autoLearnGeneration = nil
         }
-        if shouldRestoreClipboard {
-            scheduleClipboardRestore(
-                savedContents,
-                expectedText: text,
-                sessionID: sessionID,
-                on: pasteboard
-            )
-        }
-
         return PasteOutcome(result: pasteResult, autoLearnGeneration: autoLearnGeneration)
-    }
-
-    private static func snapshotClipboard(from pasteboard: NSPasteboard) -> ClipboardSnapshot {
-        (pasteboard.pasteboardItems ?? []).map { item in
-            item.types.compactMap { type in
-                if let data = item.data(forType: type) {
-                    return (type, data)
-                }
-                return nil
-            }
-        }
     }
 
     @MainActor
@@ -106,49 +96,6 @@ class CursorPaster {
             return pasteUsingAppleScript() ? .commandPosted : .commandNotPosted
         } else {
             return await pasteFromClipboard()
-        }
-    }
-
-    private static func scheduleClipboardRestore(
-        _ savedContents: ClipboardSnapshot,
-        expectedText: String,
-        sessionID: String,
-        on pasteboard: NSPasteboard
-    ) {
-        let delay = max(
-            UserDefaults.standard.double(forKey: "clipboardRestoreDelay"),
-            minimumClipboardRestoreDelay
-        )
-
-        Task { @MainActor in
-            await wait(delay)
-            guard pasteboardStillOwnedByPasteSession(pasteboard, expectedText: expectedText, sessionID: sessionID)
-            else {
-                return
-            }
-            pasteboard.clearContents()
-            if !savedContents.isEmpty {
-                pasteboard.writeObjects(pasteboardItems(from: savedContents))
-            }
-        }
-    }
-
-    private static func pasteboardStillOwnedByPasteSession(
-        _ pasteboard: NSPasteboard,
-        expectedText: String,
-        sessionID: String
-    ) -> Bool {
-        pasteboard.string(forType: .string) == expectedText
-            && pasteboard.string(forType: ClipboardManager.pasteSessionType) == sessionID
-    }
-
-    private static func pasteboardItems(from snapshot: ClipboardSnapshot) -> [NSPasteboardItem] {
-        snapshot.map { itemSnapshot in
-            let item = NSPasteboardItem()
-            for (type, data) in itemSnapshot {
-                item.setData(data, forType: type)
-            }
-            return item
         }
     }
 
